@@ -345,6 +345,23 @@ def gaps(reviews, issue_comments):
     return ""
 
 
+def net_changed(since, head):
+    """Files whose content differs between `since` and `head` (a net `git diff`
+    in the checkout, the same one main() reviews by), or None if it cannot be
+    read. CNVYR-1656: not the compare API: its file list is the union over every
+    commit in the range, so a merge of main that touched and netted out a file of
+    this PR still lists it, and the job token gets a 404 from it (HLP-1644), which
+    read as "cannot compare" and left the status red for good."""
+    try:
+        fetch(since)
+    except RuntimeError:
+        return None
+    p = subprocess.run(["git", "diff", "--name-only", "-z", f"{since}..{head}"],
+                       capture_output=True, text=True)
+    # -z: without it git quotes non-ASCII and special paths, which then match no PR file
+    return set(filter(None, p.stdout.split("\0"))) if p.returncode == 0 else None
+
+
 def stale_review(repo, pr, reviews, issue_comments, head):
     """CNVYR-1306: "review ran on abc1234, head is def5678" when the latest run
     read an older commit AND a file of this PR changed since, else "". A push
@@ -352,16 +369,16 @@ def stale_review(repo, pr, reviews, issue_comments, head):
     no new marker, so it is not flagged: it would stay red for good. A sha that
     cannot be compared (a force-push dropped it) is stale, never clean. Same
     rule as assistant scripts/review-findings.ts staleReview(): change one, change both.
+    "Changed" is the net diff (net_changed), never the compare API's file list.
     Raises RuntimeError on an unreadable PR file list, like get_all."""
     run = next(runs(reviews, issue_comments), None)
     sha = run[0][2] if run and len(run[0]) >= 3 else ""  # fallback and pre-CNVYR-469 markers have none
     if not sha or head.lower().startswith(sha.lower()):
         return ""
     msg = f"review ran on {sha[:7]}, head is {head[:7]}"
-    cmp = api("GET", f"/repos/{repo}/compare/{sha}...{head}")
-    if not isinstance(cmp, dict) or not isinstance(cmp.get("files"), list):
+    changed = net_changed(sha, head)
+    if changed is None:
         return msg
-    changed = {f.get("filename") for f in cmp["files"]}
     hit = sum(f.get("filename") in changed for f in get_all(f"/repos/{repo}/pulls/{pr}/files"))
     return f"{msg} ({hit} file(s) changed since)" if hit else ""
 
